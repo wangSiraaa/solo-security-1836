@@ -129,3 +129,48 @@ OLD_DIGEST=$(./duty-tape --root /tmp/duty-old status |
 ```
 
 撤销令是后续效力控制和追加审计事件，不是历史橡皮擦：已复制到其他值班台的文件不会被本程序删除，`table_copied/external_copy_noticed` 事件也仍在哈希链账本中。
+
+## 申诉排期口
+
+`duty_tape/appeal.py` 在已挂载的值班磁带之上加了申诉受理排期。三条边界贯穿始终：
+
+- 人员、资格、拍内柜岗、进门签到、曾办原案都以**实际挂载**的 `duty/contacts` 表为准，既不读上期纸抄班次，也不读尚在 `tmp/staging` 的碎片；
+- 公开领号屏只给具名案号与可用窗口；
+- 复核席需通过权属令牌校验，才能查到对应人员、资格与精确的回避依据。
+
+两种合法占位策略（由 `reservation_config` 或每案 `strategy` 选择）：
+
+| 策略 | 行为 | 代价/收益 |
+|---|---|---|
+| `hold` | 排期时即把主复核人与可合法顶替的备员封入预约；只有符合的备员能在主岗缺席时接手 | 占用备用名额，同拍可办案数下降 |
+| `release` | 暂不占备员，待签到截止时按当时已证实的余员与回避条件补排 | 平时多办案；临近截止候补都被占/回避时留延办凭据 |
+
+共同不变量：
+
+- 同一人同一拍只能办一案；
+- 只有 `read`（解读）与 `verify`（核验）两种资格由**两个互不兼任、均未经办原案**的人覆盖，预约才真正成立并占用一个窗口；
+- 已办的预约不会因撤销别的案或候补变化而被挪走；
+- 公示屏的 `original_handler` 字段恒为空，不暴露针对哪位原经办者要求回避。
+
+```bash
+# 登记某日的运营数据（staff 可显式给出，否则读实际挂载值班表）
+./duty-tape --root /tmp/duty-state appeal register \
+  --date 2026-11-27 --file schedule.json --staff-file staff.json \
+  --original-cases-file original_cases.json
+
+# 受理并排期（hold：封入备员 p5；release：不占备员）
+./duty-tape --root /tmp/duty-state appeal intake A1 --date 2026-11-27 \
+  --read p2 --verify p4 --standby p5 --strategy hold
+
+# 公开领号屏（只给案号与可用窗口）
+./duty-tape --root /tmp/duty-state appeal public --date 2026-11-27
+
+# 复核席：权属校验后查看人员、资格与回避依据
+./duty-tape --root /tmp/duty-state appeal review A1 --token OWNER
+
+# 换册/撤案后重查已发预约；撤销单案（其余预约照旧生效）
+./duty-tape --root /tmp/duty-state appeal recheck --date 2026-11-27 --token OWNER
+./duty-tape --root /tmp/duty-state appeal cancel B2
+```
+
+`APPEAL` 层面的决定全部追加到原有哈希链账本（`appeal_case_opened`、`appeal_booking_on_duty/promoted/extended/blocked`、`appeal_reviewer_access`、`appeal_case_cancelled` 等），可用 `history --verify` 校验。

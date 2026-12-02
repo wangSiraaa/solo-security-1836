@@ -9,6 +9,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, List
 
+from .appeal import AppealError, AppealScheduler
 from .protocol import ProtocolError, build_artifact, dependency_pin, seal_artifact, write_tape
 from .query import QueryEndpoint, QueryError
 from .receiver import RecoveryError, RecoveryTerminal
@@ -232,6 +233,89 @@ def cmd_revoke(args: argparse.Namespace) -> int:
     return 0
 
 
+def _appeal(args: argparse.Namespace) -> AppealScheduler:
+    return AppealScheduler(
+        args.root,
+        terminal=RecoveryTerminal(args.root, sealer=_sealer(args)),
+        sealer=_sealer(args),
+        reviewer_token=getattr(args, "reviewer_token", None),
+    )
+
+
+def cmd_appeal_register(args: argparse.Namespace) -> int:
+    sched = _appeal(args)
+    raw = json.loads(Path(args.file).read_text(encoding="utf-8")) if args.file else {}
+    if args.staff_file:
+        raw["staff"] = json.loads(Path(args.staff_file).read_text(encoding="utf-8"))
+    if args.original_cases_file:
+        raw["original_cases"] = json.loads(
+            Path(args.original_cases_file).read_text(encoding="utf-8")
+        )
+    _print_json(sched.register_schedule(raw, date=args.date, require_seal=args.require_seal))
+    return 0
+
+
+def cmd_appeal_intake(args: argparse.Namespace) -> int:
+    sched = _appeal(args)
+    base = {}
+    if args.read:
+        base["read"] = args.read
+    if args.verify:
+        base["verify"] = args.verify
+    standby = [p for p in (args.standby or "").split(",") if p.strip()]
+    absent = [p for p in (args.absent or "").split(",") if p.strip()]
+    kind = args.strategy
+    if kind is None:
+        kind = "hold" if args.hold else ("release" if args.release else None)
+    if kind is None:
+        raise SystemExit("intake needs --strategy hold|release (or --hold/--release)")
+    result = sched.open_case(
+        args.case_id,
+        date=args.date,
+        slot=args.slot,
+        original_case_id=args.original_case_id,
+        base=base,
+        standby=standby,
+        strategy=kind,
+        absent=absent,
+    )
+    _print_json(result)
+    return 0
+
+
+def cmd_appeal_review(args: argparse.Namespace) -> int:
+    sched = _appeal(args)
+    _print_json(sched.reviewer_check(args.case_id, token=args.token))
+    return 0
+
+
+def cmd_appeal_public(args: argparse.Namespace) -> int:
+    sched = _appeal(args)
+    _print_json(sched.public_board(args.date))
+    return 0
+
+
+def cmd_appeal_recheck(args: argparse.Namespace) -> int:
+    sched = _appeal(args)
+    _print_json(sched.recheck(date=args.date, token=args.token))
+    return 0
+
+
+def cmd_appeal_cancel(args: argparse.Namespace) -> int:
+    sched = _appeal(args)
+    revocation = None
+    if args.revocation_file:
+        revocation = json.loads(Path(args.revocation_file).read_text(encoding="utf-8"))
+    _print_json(sched.cancel_case(args.case_id, revocation))
+    return 0
+
+
+def cmd_appeal_booking(args: argparse.Namespace) -> int:
+    sched = _appeal(args)
+    _print_json(sched.booking_status(args.case_id))
+    return 0
+
+
 def cmd_serve(args: argparse.Namespace) -> int:
     endpoint = QueryEndpoint(
         args.root,
@@ -385,6 +469,61 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--port", type=int, default=8765)
     sp.set_defaults(func=cmd_serve)
 
+    # ---------------------------------------------------- appeal scheduling
+    ap = sub.add_parser("appeal", help="appeal intake scheduling mouth")
+    apsub = ap.add_subparsers(dest="appeal_cmd", required=True)
+
+    ar = apsub.add_parser("register", help="register the operational schedule for a date")
+    ar.add_argument("--date", required=True)
+    ar.add_argument("--file", help="JSON schedule object")
+    ar.add_argument("--staff-file", help="JSON list of explicit staff rows")
+    ar.add_argument("--original-cases-file", help="JSON map case_id -> former handler ids")
+    ar.add_argument("--require-seal", action="store_true")
+    ar.add_argument("--reviewer-token")
+    ar.set_defaults(func=cmd_appeal_register)
+
+    ai = apsub.add_parser("intake", help="open/accept an appeal and schedule it")
+    ai.add_argument("case_id")
+    ai.add_argument("--date", required=True)
+    ai.add_argument("--slot")
+    ai.add_argument("--original-case-id")
+    ai.add_argument("--read", help="person_id for the read seat")
+    ai.add_argument("--verify", help="person_id for the verify seat")
+    ai.add_argument("--standby", help="comma-separated standby person ids (hold)")
+    ai.add_argument("--absent", help="comma-separated main ids absent in reality")
+    ai.add_argument("--strategy", choices=["hold", "release"])
+    ai.add_argument("--hold", action="store_true")
+    ai.add_argument("--release", action="store_true")
+    ai.add_argument("--reviewer-token")
+    ai.set_defaults(func=cmd_appeal_intake)
+
+    av = apsub.add_parser("review", help="reviewer view after ownership check")
+    av.add_argument("case_id")
+    av.add_argument("--token")
+    av.set_defaults(func=cmd_appeal_review)
+
+    apub = apsub.add_parser("public", help="public number screen (named ids + windows)")
+    apub.add_argument("--date")
+    apub.add_argument("--reviewer-token")
+    apub.set_defaults(func=cmd_appeal_public)
+
+    arc = apsub.add_parser("recheck", help="re-verify already-issued bookings")
+    arc.add_argument("--date")
+    arc.add_argument("--token")
+    arc.add_argument("--reviewer-token")
+    arc.set_defaults(func=cmd_appeal_recheck)
+
+    ac = apsub.add_parser("cancel", help="cancel one booking (others unaffected)")
+    ac.add_argument("case_id")
+    ac.add_argument("--revocation-file")
+    ac.add_argument("--reviewer-token")
+    ac.set_defaults(func=cmd_appeal_cancel)
+
+    ab = apsub.add_parser("booking", help="public status of one booking")
+    ab.add_argument("case_id")
+    ab.add_argument("--reviewer-token")
+    ab.set_defaults(func=cmd_appeal_booking)
+
     return p
 
 
@@ -393,7 +532,7 @@ def main(argv: List[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         return int(args.func(args))
-    except (RecoveryError, QueryError, ReceiptError, ProtocolError, OSError) as e:
+    except (RecoveryError, QueryError, ReceiptError, ProtocolError, OSError, AppealError) as e:
         _print_json({"error": str(e)})
         return 1
 

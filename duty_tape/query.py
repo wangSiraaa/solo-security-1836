@@ -124,6 +124,51 @@ class QueryEndpoint:
                 )
         return duty, lockers
 
+    def duty_records(self, date: str | None = None) -> Dict[str, Any]:
+        """Return raw, verified duty rows (all CSV columns) for staffing.
+
+        Unlike :meth:`duty_roster`, this keeps optional signed columns such as
+        credentials, previously handled case codes, presence, or standby
+        designation, and returns the exact mount that produced them.  Appeal
+        scheduling must derive people from this mounted view only: staging
+        fragments and previous-generation "paper" rosters are never consulted.
+        """
+        duty, lockers = self._checked_duty_pair()
+        contacts_table = self._table("contacts", required=False)
+        contacts = contacts_table["rows"] if contacts_table else []
+        locker_map = {r.get("locker_id"): r for r in lockers["rows"]}
+
+        rows: List[Dict[str, str]] = []
+        for row in duty["rows"]:
+            if date is not None and row.get("date") != date:
+                continue
+            merged = dict(row)
+            person_id = row.get("person_id")
+            contact = self._find_contact(contacts, person_id) if person_id else None
+            if contact is not None:
+                for key, value in contact.items():
+                    if value and not merged.get(key):
+                        merged[key] = value
+                merged["name"] = contact.get("name") or merged.get("name")
+                merged["abbreviation"] = contact.get("abbr") or contact.get(
+                    "abbreviation"
+                )
+            locker_row = locker_map.get(row.get("locker_id", ""))
+            if locker_row is not None:
+                merged["locker_number"] = locker_row.get("locker_number") or locker_row.get(
+                    "number"
+                )
+            rows.append(merged)
+
+        return {
+            "rows": rows,
+            "entries": {
+                "duty": duty["entry"],
+                "lockers": lockers["entry"],
+                "contacts": contacts_table["entry"] if contacts_table else None,
+            },
+        }
+
     def duty_roster(self, date: str | None = None) -> List[Dict[str, Any]]:
         duty, lockers = self._checked_duty_pair()
         locker_map = {r.get("locker_id"): r for r in lockers["rows"]}

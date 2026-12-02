@@ -136,6 +136,10 @@ class RecoveryTerminal:
                 count += 1
         return {"events": count, "tip": prev_hash, "valid": True}
 
+    def record_event(self, event_type: str, **fields: Any) -> Dict[str, Any]:
+        """Append a domain event to the tamper-evident hash-chain ledger."""
+        return self._event(event_type, **fields)
+
     def history(self, event_types: Iterable[str] | None = None) -> List[Dict[str, Any]]:
         wanted = set(event_types) if event_types is not None else None
         out: List[Dict[str, Any]] = []
